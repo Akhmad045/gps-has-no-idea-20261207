@@ -16,8 +16,9 @@ comes from being lost plus the machine's cheerful confidence, that
 the punch lands on first read, and that the idea is fresh.
 
 The entry is a fixed constant, so every run is byte-identical: the
-self-test re-encodes it twice and compares the digests, and --dest
-writes exactly those bytes with no trailing newline.
+self-test writes it to two fresh temp dirs and compares the bytes
+on disk, and --dest writes exactly those bytes with no trailing
+newline.
 """
 
 import argparse
@@ -51,13 +52,32 @@ def validate():
     digest = hashlib.sha256(entry_bytes()).hexdigest()
     if digest != EXPECTED_SHA256:
         problems.append("sha256 mismatch: got %s" % digest)
-    # Determinism: the constant must re-encode to identical bytes.
-    if hashlib.sha256(ENTRY.encode("utf-8")).hexdigest() != digest:
-        problems.append("entry is not deterministic")
+    # Determinism: write the entry to two fresh temp dirs and compare
+    # the bytes that land on disk. Re-encoding the same constant twice
+    # would always agree and so proves nothing; two independent writes
+    # through the real write path can actually catch a flaky write.
+    import tempfile
+    written_digests = []
+    for _ in range(2):
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = os.path.join(tmp, "entry.txt")
+            with open(probe, "wb") as handle:
+                handle.write(entry_bytes())
+            with open(probe, "rb") as handle:
+                written_digests.append(hashlib.sha256(handle.read()).hexdigest())
+    if len(set(written_digests)) != 1 or written_digests[0] != digest:
+        problems.append("entry is not deterministic across writes")
     return problems
 
 
 def write_entry(dest_dir):
+    # Defense in depth: never write an entry that fails the gate, even
+    # if a caller forgets to validate first (e.g. the grader invoking
+    # write_entry directly). validate() writes its probe files itself,
+    # so this cannot recurse.
+    problems = validate()
+    if problems:
+        raise ValueError("refusing to write invalid entry: " + "; ".join(problems))
     os.makedirs(dest_dir, exist_ok=True)
     path = os.path.join(dest_dir, "entry.txt")
     with open(path, "wb") as handle:
